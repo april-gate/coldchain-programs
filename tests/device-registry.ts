@@ -566,6 +566,67 @@ describe("device-registry", () => {
       const d = Keypair.generate();
       await expectError(() => addDevicesIx(ctx, [d]).signers([d]).rpc(), "ShipmentSealed");
     });
+
+    it("resumes provisioning after a restart, using the on-chain device list", async () => {
+      // The service's plan: 15 devices with known identity keys.
+      const ctx = await createShipment(15);
+      const plan = Array.from({ length: 15 }, () => ({ key: Keypair.generate(), identity: makeIdentity() }));
+      const send = (batch: typeof plan) =>
+        addDevicesIx(
+          ctx,
+          batch.map((p) => p.key),
+          { identities: batch.map((p) => p.identity) }
+        )
+          .signers(batch.map((p) => p.key))
+          .rpc({ commitment: "confirmed" });
+
+      // First batch lands, then the service goes down.
+      const firstBatch = plan.slice(0, 5);
+      await send(firstBatch);
+
+      // After restart the service keeps no local progress: it reads the shipment.
+      const listedKeys = async () =>
+        new Set((await program.account.shipment.fetch(ctx.shipment)).devices.map((d) => d.deviceKey.toBase58()));
+      let listed = await listedKeys();
+      let acct = await program.account.shipment.fetch(ctx.shipment);
+      assert.equal(listed.size, 5);
+      assert.isFalse(acct.sealed);
+
+      // While partially provisioned, no proofs are accepted.
+      await expectError(() => submitProofs(ctx, firstBatch[0].key, makeEntries(ctx, 1)), "ShipmentNotSealed");
+
+      // Unsure whether the last batch landed, a blind resend is refused and adds nothing.
+      await expectError(() => send(firstBatch), "DeviceAlreadyListed");
+      // So is a batch mixing listed and new devices: the call is atomic.
+      await expectError(() => send([plan[0], plan[5], plan[6]]), "DeviceAlreadyListed");
+      assert.equal((await listedKeys()).size, 5);
+
+      // Diff the plan against the chain and finish, in different batch sizes and order.
+      const remaining = plan.filter((p) => !listed.has(p.key.publicKey.toBase58())).reverse();
+      assert.equal(remaining.length, 10);
+      const sizes = [3, 4, 3];
+      let offset = 0;
+      for (const [i, size] of sizes.entries()) {
+        const sig = await send(remaining.slice(offset, offset + size));
+        offset += size;
+        const sealedEvents = (await eventsOf(sig)).filter((e) => e.name === "shipmentSealed");
+        const last = i === sizes.length - 1;
+        assert.equal(sealedEvents.length, last ? 1 : 0);
+        assert.equal((await program.account.shipment.fetch(ctx.shipment)).sealed, last);
+      }
+
+      // Every planned device is listed once, with its own identity key.
+      acct = await program.account.shipment.fetch(ctx.shipment);
+      assert.equal(acct.devices.length, 15);
+      for (const p of plan) {
+        const entries = acct.devices.filter((d) => d.deviceKey.equals(p.key.publicKey));
+        assert.equal(entries.length, 1);
+        assert.deepEqual(entries[0].identityPubkey, p.identity);
+      }
+
+      // Sealed: proofs now accepted from any listed device, including one added after the restart.
+      await submitProofs(ctx, remaining[0].key, makeEntries(ctx, 1));
+    });
   });
 
   // Measurements ─────────────────────────────────────────────────────────────
