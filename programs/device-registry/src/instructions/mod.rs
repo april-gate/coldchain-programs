@@ -1,10 +1,10 @@
 #![allow(ambiguous_glob_reexports)]
 
-pub mod register_device;
+pub mod initialize_config;
+pub mod set_provisioning_authority;
 pub mod create_shipment;
-pub mod assign_device;
-pub mod end_assignment;
-pub mod submit_proof;
+pub mod add_devices;
+pub mod submit_proofs;
 pub mod close_shipment;
 pub mod attest_shipment_verification;
 
@@ -14,11 +14,11 @@ pub mod attest_shipment_verification;
 //
 // The "ambiguous glob re-exports" warning about `handler` is harmless —
 // each handler is only called via its fully-qualified path
-// (e.g. `instructions::register_device::handler`) from lib.rs.
-pub use register_device::*;
+// (e.g. `instructions::add_devices::handler`) from lib.rs.
+pub use initialize_config::*;
+pub use set_provisioning_authority::*;
 pub use create_shipment::*;
-pub use assign_device::*;
-pub use end_assignment::*;
-pub use submit_proof::*;
+pub use add_devices::*;
+pub use submit_proofs::*;
 pub use close_shipment::*;
 pub use attest_shipment_verification::*;

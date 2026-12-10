@@ -1,5 +1,13 @@
 # Implementation Spec: On-Chain Hash-Chain Integrity Anchor
 
+> **Superseded in part (2026-12-10).** This was the spec for the original
+> hash-chain change. Since the device-keys-in-Shipment release, each fold also
+> binds the submitting device and the proof timestamp:
+> `SHA256(prev ‖ commitment ‖ sequence_le(u32) ‖ device_key ‖ timestamp_le(i64))`,
+> and the `DeviceRegistry` / `DeviceAssignment` accounts no longer exist. The
+> genesis hash is unchanged. The reference implementation is
+> `programs/device-registry/src/logic.rs` (`genesis_hash`, `fold_chain_hash`).
+
 ## Design decision
 
 The `Shipment` PDA will carry a constant-size cryptographic hash chain

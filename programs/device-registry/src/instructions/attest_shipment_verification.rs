@@ -1,8 +1,8 @@
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::sysvar::instructions as instructions_sysvar;
 
-use crate::errors::*;
 use crate::events::*;
+use crate::logic;
 use crate::state::*;
 
 pub fn handler(
@@ -13,17 +13,12 @@ pub fn handler(
 ) -> Result<()> {
     let shipment = &mut ctx.accounts.shipment;
 
-    // 1. A shipment must be dissolved (closed) before it can be attested — the
-    //    proof history an attestation pins to is only final after close.
-    require!(shipment.closed, ColdchainError::ShipmentNotClosed);
+    // A shipment must be closed before it can be attested (the proof history
+    // an attestation pins to is only final after close), and there must be a
+    // free attestation slot.
+    logic::validate_attest(shipment.closed, shipment.attestations.len())?;
 
-    // 2. Capacity check against the reserved inline storage budget.
-    require!(
-        shipment.attestations.len() < Shipment::MAX_ATTESTATIONS,
-        ColdchainError::AttestationCapacityExceeded
-    );
-
-    // 3. Verify the attestation signature.
+    // Verify the attestation signature.
     //    TODO(signature-verification): The hardened design verifies the
     //    verifier's ed25519 signature over the attestation payload
     //      shipment_pubkey || chain_hash_at_verification || outcome_byte

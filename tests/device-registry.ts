@@ -1,5 +1,5 @@
 import * as anchor from "@coral-xyz/anchor";
-import { Program } from "@coral-xyz/anchor";
+import { Program, BN } from "@coral-xyz/anchor";
 import { DeviceRegistry } from "../target/types/device_registry";
 
 import {
@@ -7,65 +7,93 @@ import {
   Keypair,
   SystemProgram,
   SYSVAR_INSTRUCTIONS_PUBKEY,
+  Transaction,
+  TransactionInstruction,
+  sendAndConfirmTransaction,
 } from "@solana/web3.js";
 import { assert } from "chai";
 import * as crypto from "crypto";
 
+const BPF_UPGRADEABLE_LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
+const PACKET_DATA_SIZE = 1232;
+const DEFAULT_CU_LIMIT = 200_000;
+
 describe("device-registry", () => {
-  const provider = anchor.AnchorProvider.env();
+  // "confirmed" rather than the default "processed": with "processed", recent
+  // validators intermittently reject the fetched blockhash ("Blockhash not found").
+  const envProvider = anchor.AnchorProvider.env();
+  const provider = new anchor.AnchorProvider(envProvider.connection, envProvider.wallet, {
+    commitment: "confirmed",
+    preflightCommitment: "confirmed",
+  });
   anchor.setProvider(provider);
 
   const program = anchor.workspace.deviceRegistry as Program<DeviceRegistry>;
-  const authority = provider.wallet as anchor.Wallet;
+  const wallet = provider.wallet as anchor.Wallet;
+  const connection = provider.connection;
+  const eventParser = new anchor.EventParser(program.programId, new anchor.BorshCoder(program.idl));
+
+  // Limits, read from the IDL so the tests follow the program (the client
+  // camel-cases IDL names, so compare without case or underscores).
+  const norm = (s: string) => s.replace(/_/g, "").toLowerCase();
+  const constant = (name: string) => Number(program.idl.constants!.find((c) => norm(c.name) === norm(name))!.value);
+  const MAX_DEVICES = constant("MAX_DEVICES");
+  const MAX_ATTESTATIONS = constant("MAX_ATTESTATIONS");
+  const MAX_DEVICES_PER_ADD = constant("MAX_DEVICES_PER_ADD");
+  const MAX_PROOFS_PER_TX = constant("MAX_PROOFS_PER_TX");
+
+  // The provider wallet is the program's upgrade authority on localnet
+  // (Anchor.toml: [test] upgradeable = true) and is made the provisioning
+  // authority, so the suite can be re-run against an existing Config.
+  const provisioner = wallet.payer;
+
+  const [configPda] = PublicKey.findProgramAddressSync([Buffer.from("config")], program.programId);
+  const [programDataPda] = PublicKey.findProgramAddressSync([program.programId.toBuffer()], BPF_UPGRADEABLE_LOADER);
 
   // Helpers ──────────────────────────────────────────────────────────────────
 
-  /** Generate a 32-byte device_id whose first 9 bytes look like an ATECC serial. */
-  function makeDeviceId(): number[] {
-    const id = Buffer.alloc(32);
-    id[0] = 0x01;
-    id[1] = 0x23;
-    crypto.randomBytes(6).copy(id, 2);
-    id[8] = 0xee;
-    return Array.from(id);
-  }
-
-  /** Mock compressed P-256 public key (33 bytes). For tests; not validated on-chain. */
-  function makePubkey(): number[] {
-    const pk = Buffer.alloc(33);
-    pk[0] = 0x02;
-    crypto.randomBytes(32).copy(pk, 1);
-    return Array.from(pk);
-  }
-
-  /** Random 32-byte value (used for both nonces and commitments). */
   function rand32(): number[] {
     return Array.from(crypto.randomBytes(32));
   }
 
-    /**
-     * Fund a keypair by transferring from the provider wallet, avoiding the
-     * devnet airdrop faucet (which is rate-limited and fails in CI / repeated runs).
-     * Works identically on localnet and devnet.
-     */
-    async function fundFromProvider(target: PublicKey, lamports: number) {
-        const tx = new anchor.web3.Transaction().add(
-            SystemProgram.transfer({
-                fromPubkey: authority.publicKey,
-                toPubkey: target,
-                lamports,
-            })
-        );
-        await provider.sendAndConfirm(tx);
-    }
+  /** Mock compressed P-256 public key (33 bytes); only the prefix is checked on-chain. */
+  function makeIdentity(prefix = 0x02): number[] {
+    const pk = Buffer.alloc(33);
+    pk[0] = prefix;
+    crypto.randomBytes(32).copy(pk, 1);
+    return Array.from(pk);
+  }
 
+  function sha256(...parts: Buffer[]): Buffer {
+    const h = crypto.createHash("sha256");
+    for (const p of parts) h.update(p);
+    return h.digest();
+  }
 
-  function devicePda(deviceId: number[]): PublicKey {
-    const [pda] = PublicKey.findProgramAddressSync(
-      [Buffer.from("device"), Buffer.from(deviceId)],
-      program.programId
-    );
-    return pda;
+  function i64le(v: number | BN): Buffer {
+    return new BN(v.toString()).toTwos(64).toArrayLike(Buffer, "le", 8);
+  }
+
+  function u32le(v: number): Buffer {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(v, 0);
+    return b;
+  }
+
+  /** SHA256("april-gate-shipment-genesis-v1" ‖ shipment ‖ created_at_le). */
+  function genesisHash(shipment: PublicKey, createdAt: BN): Buffer {
+    return sha256(Buffer.from("april-gate-shipment-genesis-v1"), shipment.toBuffer(), i64le(createdAt));
+  }
+
+  /** SHA256(prev ‖ commitment ‖ sequence_le(u32) ‖ device_key ‖ timestamp_le(i64)). */
+  function fold(
+    prev: Buffer,
+    commitment: number[],
+    sequence: number,
+    device: PublicKey,
+    timestamp: number | BN
+  ): Buffer {
+    return sha256(prev, Buffer.from(commitment), u32le(sequence), device.toBuffer(), i64le(timestamp));
   }
 
   function shipmentPda(authority: PublicKey, nonce: number[]): PublicKey {
@@ -76,736 +104,789 @@ describe("device-registry", () => {
     return pda;
   }
 
-  function assignmentPda(device: PublicKey, sequence: number): PublicKey {
-    const seqBuf = Buffer.alloc(4);
-    seqBuf.writeUInt32LE(sequence, 0);
-    const [pda] = PublicKey.findProgramAddressSync(
-      [Buffer.from("assignment"), device.toBuffer(), seqBuf],
-      program.programId
+  async function fund(target: PublicKey, lamports: number) {
+    const tx = new Transaction().add(
+      SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: target, lamports })
     );
-    return pda;
+    await provider.sendAndConfirm(tx);
   }
 
-  /**
-   * Register a device, create a shipment, and assign the device to it.
-   * Returns the keys needed to drive submit_proof / close_shipment tests.
-   */
-  async function setupAssignedDevice() {
-    const deviceId = makeDeviceId();
-    const pubkey = makePubkey();
-    const device = devicePda(deviceId);
-    const nonce = rand32();
-    const shipment = shipmentPda(authority.publicKey, nonce);
-    const manifest = rand32();
-
-    await program.methods
-      .registerDevice(deviceId, pubkey)
-      .accounts({
-        device,
-        authority: authority.publicKey,
-        systemProgram: SystemProgram.programId,
-      })
-      .rpc();
-
-    await program.methods
-      .createShipment(nonce, manifest)
-      .accounts({
-        shipment,
-        authority: authority.publicKey,
-        systemProgram: SystemProgram.programId,
-      })
-      .rpc();
-
-    const assignment = assignmentPda(device, 0);
-    await program.methods
-      .assignDevice()
-      .accounts({
-        device,
-        shipment,
-        assignment,
-        authority: authority.publicKey,
-        systemProgram: SystemProgram.programId,
-      })
-      .rpc();
-
-    return { deviceId, device, nonce, shipment, assignment, manifest };
-  }
-
-  /** SHA-256 of the concatenation of the given buffers (mirrors on-chain hashv). */
-  function sha256(...parts: Buffer[]): Buffer {
-    const h = crypto.createHash("sha256");
-    for (const p of parts) h.update(p);
-    return h.digest();
-  }
-
-  /**
-   * Client-side replica of the on-chain genesis chain hash:
-   *   SHA256("april-gate-shipment-genesis-v1" || shipment_pda || created_at_le)
-   */
-  function genesisChainHash(shipmentPda: PublicKey, createdAt: anchor.BN): Buffer {
-    return sha256(
-      Buffer.from("april-gate-shipment-genesis-v1"),
-      shipmentPda.toBuffer(),
-      createdAt.toArrayLike(Buffer, "le", 8)
-    );
-  }
-
-  /**
-   * Client-side replica of one on-chain chain fold:
-   *   SHA256(prev_chain_hash || proof_commitment || sequence_u32_le)
-   */
-  function foldProof(prev: Buffer, commitment: number[], sequence: number): Buffer {
-    const seq = Buffer.alloc(4);
-    seq.writeUInt32LE(sequence, 0);
-    return sha256(prev, Buffer.from(commitment), seq);
-  }
-
-  /** Submit a single proof commitment against an assigned device's shipment. */
-  async function submitProof(ctx: any, commitment: number[]) {
-    await program.methods
-      .submitProof(commitment)
-      .accounts({
-        assignment: ctx.assignment,
-        shipment: ctx.shipment,
-        device: ctx.device,
-        submitter: authority.publicKey,
-      })
-      .rpc();
-  }
-
-  /** Set up an assigned device, submit `nProofs` proofs, then close the shipment. */
-  async function setupClosedShipment(nProofs = 2) {
-    const ctx = await setupAssignedDevice();
-    for (let i = 0; i < nProofs; i++) {
-      await submitProof(ctx, rand32());
+  /** Assert that `fn` fails with the named program error. */
+  async function expectError(fn: () => Promise<unknown>, code: string) {
+    try {
+      await fn();
+    } catch (e: any) {
+      const text = [String(e), ...(e.logs ?? []), ...(e.transactionLogs ?? [])].join("\n");
+      assert.include(text, code, `expected ${code}, got:\n${text}`);
+      return;
     }
+    assert.fail(`expected ${code}, but the call succeeded`);
+  }
+
+  /** Assert that `fn` fails, for any reason (e.g. a missing signature). */
+  async function expectFailure(fn: () => Promise<unknown>) {
+    let failed = false;
+    try {
+      await fn();
+    } catch {
+      failed = true;
+    }
+    assert.isTrue(failed, "expected the call to fail");
+  }
+
+  /** Parse this program's events from a confirmed transaction. */
+  async function eventsOf(sig: string): Promise<{ name: string; data: any }[]> {
+    for (let i = 0; i < 20; i++) {
+      const tx = await connection.getTransaction(sig, {
+        commitment: "confirmed",
+        maxSupportedTransactionVersion: 0,
+      });
+      if (tx) return Array.from(eventParser.parseLogs(tx.meta!.logMessages!));
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    throw new Error(`transaction ${sig} not found`);
+  }
+
+  async function computeUnitsOf(sig: string): Promise<number> {
+    for (let i = 0; i < 20; i++) {
+      const tx = await connection.getTransaction(sig, {
+        commitment: "confirmed",
+        maxSupportedTransactionVersion: 0,
+      });
+      if (tx) return tx.meta!.computeUnitsConsumed!;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    throw new Error(`transaction ${sig} not found`);
+  }
+
+  /** Serialized size of a legacy transaction with the given instructions. */
+  async function txSize(feePayer: PublicKey, ixs: TransactionInstruction[]): Promise<number> {
+    const tx = new Transaction().add(...ixs);
+    tx.feePayer = feePayer;
+    tx.recentBlockhash = (await connection.getLatestBlockhash()).blockhash;
+    const message = tx.compileMessage();
+    const sigs = message.header.numRequiredSignatures;
+    const shortvecLen = sigs < 0x80 ? 1 : 2;
+    return shortvecLen + 64 * sigs + message.serialize().length;
+  }
+
+  /** Send instructions with an explicit fee payer and extra signers. */
+  async function sendWith(feePayer: Keypair, signers: Keypair[], ixs: TransactionInstruction[]): Promise<string> {
+    const tx = new Transaction().add(...ixs);
+    tx.feePayer = feePayer.publicKey;
+    // Plain web3 send: provider.sendAndConfirm would also sign with the wallet.
+    return sendAndConfirmTransaction(connection, tx, [feePayer, ...signers], { commitment: "confirmed" });
+  }
+
+  // Shipment helpers
+
+  interface ShipmentCtx {
+    shipment: PublicKey;
+    nonce: number[];
+    manifest: number[];
+    expected: number;
+    devices: Keypair[];
+    /** Next timestamp to use for a proof (strictly increasing, in the past). */
+    nextTs: number;
+  }
+
+  async function createShipment(expected: number): Promise<ShipmentCtx> {
+    const nonce = rand32();
+    const manifest = rand32();
+    const shipment = shipmentPda(wallet.publicKey, nonce);
     await program.methods
-      .closeShipment()
-      .accounts({ shipment: ctx.shipment, authority: authority.publicKey })
+      .createShipment(nonce, manifest, expected)
+      .accountsPartial({ shipment, authority: wallet.publicKey, systemProgram: SystemProgram.programId })
       .rpc();
+    return {
+      shipment,
+      nonce,
+      manifest,
+      expected,
+      devices: [],
+      // A day in the past: well before the validator clock, leaving room for
+      // many increasing timestamps.
+      nextTs: Math.floor(Date.now() / 1000) - 86_400,
+    };
+  }
+
+  function addDevicesIx(
+    ctx: ShipmentCtx,
+    devices: Keypair[],
+    opts: {
+      identities?: number[][];
+      manifest?: number[];
+      signerFlags?: boolean[];
+      provisioningAuthority?: PublicKey;
+      extraAccounts?: PublicKey[];
+    } = {}
+  ) {
+    const identities = opts.identities ?? devices.map(() => makeIdentity());
+    const remaining = [
+      ...devices.map((d, i) => ({
+        pubkey: d.publicKey,
+        isSigner: opts.signerFlags ? opts.signerFlags[i] : true,
+        isWritable: false,
+      })),
+      ...(opts.extraAccounts ?? []).map((pubkey) => ({ pubkey, isSigner: false, isWritable: false })),
+    ];
+    return program.methods
+      .addDevices(opts.manifest ?? ctx.manifest, identities)
+      .accountsPartial({
+        shipment: ctx.shipment,
+        config: configPda,
+        provisioningAuthority: opts.provisioningAuthority ?? provisioner.publicKey,
+      })
+      .remainingAccounts(remaining);
+  }
+
+  /** Add `devices` (each signing) and record them on the context. */
+  async function addDevices(ctx: ShipmentCtx, devices: Keypair[]): Promise<string> {
+    const sig = await addDevicesIx(ctx, devices).signers(devices).rpc({ commitment: "confirmed" });
+    ctx.devices.push(...devices);
+    return sig;
+  }
+
+  /** Create a shipment with `n` devices and fill it (sealing it), in as many calls as needed. */
+  async function sealedShipment(n: number): Promise<ShipmentCtx> {
+    const ctx = await createShipment(n);
+    const devices = Array.from({ length: n }, () => Keypair.generate());
+    for (let i = 0; i < n; i += MAX_DEVICES_PER_ADD) {
+      await addDevices(ctx, devices.slice(i, i + MAX_DEVICES_PER_ADD));
+    }
     return ctx;
   }
 
-  /** Attest a shipment as `verifier`. Defaults to the provider wallet. */
-  async function attest(
-    shipment: PublicKey,
-    chainHashAtVerification: number[],
-    outcome: any,
-    verifier?: Keypair
-  ) {
-    const verifierKey = verifier ? verifier.publicKey : authority.publicKey;
-    const signature = Array.from(crypto.randomBytes(64));
+  interface Entry {
+    commitment: number[];
+    timestamp: BN;
+    devicesReporting: number;
+    devicesInAgreement: number;
+  }
+
+  /** `n` valid entries with increasing past timestamps, advancing `ctx.nextTs`. */
+  function makeEntries(ctx: ShipmentCtx, n: number): Entry[] {
+    return Array.from({ length: n }, () => ({
+      commitment: rand32(),
+      timestamp: new BN(ctx.nextTs++),
+      devicesReporting: ctx.expected,
+      devicesInAgreement: ctx.expected,
+    }));
+  }
+
+  function submitProofsIx(ctx: ShipmentCtx, submitter: PublicKey, entries: Entry[]) {
+    return program.methods.submitProofs(entries).accountsPartial({ shipment: ctx.shipment, submitter });
+  }
+
+  async function submitProofs(ctx: ShipmentCtx, device: Keypair, entries: Entry[]): Promise<string> {
+    return submitProofsIx(ctx, device.publicKey, entries).signers([device]).rpc({ commitment: "confirmed" });
+  }
+
+  async function closeShipment(ctx: ShipmentCtx) {
+    await program.methods
+      .closeShipment()
+      .accountsPartial({ shipment: ctx.shipment, authority: wallet.publicKey })
+      .rpc();
+  }
+
+  async function attest(shipment: PublicKey, chainHash: number[], outcome: any, verifier?: Keypair) {
     const builder = program.methods
-      .attestShipmentVerification(chainHashAtVerification, outcome, signature)
-      .accounts({
+      .attestShipmentVerification(chainHash, outcome, Array.from(crypto.randomBytes(64)))
+      .accountsPartial({
         shipment,
-        verifier: verifierKey,
+        verifier: verifier ? verifier.publicKey : wallet.publicKey,
         instructionsSysvar: SYSVAR_INSTRUCTIONS_PUBKEY,
         systemProgram: SystemProgram.programId,
       });
-    if (verifier) builder.signers([verifier]);
-    await builder.rpc();
+    return verifier ? builder.signers([verifier]).rpc() : builder.rpc();
   }
 
-  // Device ─────────────────────────────────────────────────────────────────────
+  // Config ───────────────────────────────────────────────────────────────────
 
-  describe("register_device", () => {
-    it("registers a device", async () => {
-      const deviceId = makeDeviceId();
-      const pubkey = makePubkey();
-      const device = devicePda(deviceId);
+  describe("config", () => {
+    function initIx(signer: PublicKey, provisioning: PublicKey) {
+      return program.methods.initializeConfig(provisioning).accountsPartial({
+        config: configPda,
+        upgradeAuthority: signer,
+        program: program.programId,
+        programData: programDataPda,
+        systemProgram: SystemProgram.programId,
+      });
+    }
 
-      await program.methods
-        .registerDevice(deviceId, pubkey)
-        .accounts({
-          device,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
+    it("only the upgrade authority can initialize", async function () {
+      if (await connection.getAccountInfo(configPda)) {
+        const cfg = await program.account.config.fetch(configPda);
+        assert.ok(cfg.provisioningAuthority.equals(provisioner.publicKey));
+        this.skip(); // already initialized (re-run against an existing cluster)
+      }
 
-      const acct = await program.account.deviceRegistry.fetch(device);
-      assert.deepEqual(acct.deviceId, deviceId);
-      assert.deepEqual(acct.pubkey, pubkey);
-      assert.equal(acct.assignmentCount, 0);
-      assert.ok(acct.authority.equals(authority.publicKey));
-      assert.ok(acct.currentAssignment.equals(PublicKey.default));
+      const stranger = Keypair.generate();
+      await fund(stranger.publicKey, 1e8);
+      await expectError(() => initIx(stranger.publicKey, stranger.publicKey).signers([stranger]).rpc(), "Unauthorized");
+
+      const sig = await initIx(wallet.publicKey, provisioner.publicKey).rpc({ commitment: "confirmed" });
+      const cfg = await program.account.config.fetch(configPda);
+      assert.ok(cfg.provisioningAuthority.equals(provisioner.publicKey));
+
+      const ev = (await eventsOf(sig)).find((e) => e.name === "provisioningAuthoritySet")!;
+      assert.ok(ev.data.previous.equals(PublicKey.default));
+      assert.ok(ev.data.current.equals(provisioner.publicKey));
+    });
+
+    it("cannot be initialized twice", async () => {
+      await expectFailure(() => initIx(wallet.publicKey, provisioner.publicKey).rpc());
+    });
+
+    it("only the current provisioning authority can rotate it", async () => {
+      const next = Keypair.generate();
+      const rotate = (signer: Keypair, to: PublicKey) =>
+        program.methods
+          .setProvisioningAuthority(to)
+          .accountsPartial({ config: configPda, provisioningAuthority: signer.publicKey })
+          .signers([signer])
+          .rpc({ commitment: "confirmed" });
+
+      await expectError(() => rotate(next, next.publicKey), "ProvisioningAuthorityMismatch");
+
+      const sig = await rotate(provisioner, next.publicKey);
+      let cfg;
+      try {
+        cfg = await program.account.config.fetch(configPda);
+        assert.ok(cfg.provisioningAuthority.equals(next.publicKey));
+        const ev = (await eventsOf(sig)).find((e) => e.name === "provisioningAuthoritySet")!;
+        assert.ok(ev.data.previous.equals(provisioner.publicKey));
+
+        // The old authority can no longer rotate or add devices.
+        await expectError(() => rotate(provisioner, provisioner.publicKey), "ProvisioningAuthorityMismatch");
+        const ctx = await createShipment(1);
+        const d = Keypair.generate();
+        await expectError(() => addDevicesIx(ctx, [d]).signers([d]).rpc(), "ProvisioningAuthorityMismatch");
+      } finally {
+        // Rotate back so the rest of the suite can provision, even if a check failed.
+        await rotate(next, provisioner.publicKey);
+      }
+      cfg = await program.account.config.fetch(configPda);
+      assert.ok(cfg.provisioningAuthority.equals(provisioner.publicKey));
     });
   });
 
-  // Shipment ───────────────────────────────────────────────────────────────────
+  // create_shipment ──────────────────────────────────────────────────────────
 
   describe("create_shipment", () => {
-    it("creates a shipment with 32-byte nonce and manifest commitment", async () => {
-      const nonce = rand32();
-      const manifest = rand32();
-      const shipment = shipmentPda(authority.publicKey, nonce);
+    it("rejects an expected device count of 0 or above MAX_DEVICES", async () => {
+      await expectError(() => createShipment(0), "InvalidDeviceCount");
+      await expectError(() => createShipment(MAX_DEVICES + 1), "InvalidDeviceCount");
+    });
 
-      await program.methods
-        .createShipment(nonce, manifest)
-        .accounts({
-          shipment,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
+    it("sizes the account for the expected device count", async () => {
+      const sizes: number[] = [];
+      for (const n of [1, 5, MAX_DEVICES]) {
+        const ctx = await createShipment(n);
+        const info = await connection.getAccountInfo(ctx.shipment);
+        sizes.push(info!.data.length);
+      }
+      // 69 bytes per device entry: key(32) + identity(33) + proof_count(4).
+      assert.equal(sizes[1] - sizes[0], 4 * 69);
+      assert.equal(sizes[2] - sizes[0], (MAX_DEVICES - 1) * 69);
+    });
 
-      const acct = await program.account.shipment.fetch(shipment);
-      assert.deepEqual(acct.nonce, nonce);
-      assert.deepEqual(acct.manifestCommitment, manifest);
+    it("initializes the new fields", async () => {
+      const ctx = await createShipment(5);
+      const acct = await program.account.shipment.fetch(ctx.shipment);
+      assert.equal(acct.expectedDeviceCount, 5);
+      assert.isFalse(acct.sealed);
+      assert.isFalse(acct.closed);
+      assert.equal(acct.devices.length, 0);
       assert.equal(acct.proofCount, 0);
-      assert.equal(acct.closed, false);
-      assert.ok(acct.authority.equals(authority.publicKey));
+      assert.equal(acct.lastProofTimestamp.toNumber(), 0);
+      assert.deepEqual(Buffer.from(acct.manifestCommitment), Buffer.from(ctx.manifest));
+      assert.deepEqual(Buffer.from(acct.chainHash), genesisHash(ctx.shipment, acct.createdAt));
     });
 
-    it("derives distinct PDAs for same nonce under different authorities", async () => {
-      // Privacy property: knowing the authority + guessing nonces is not
-      // enough to enumerate, because the 32-byte nonce is unguessable.
-      // This just demonstrates seed independence.
-      const nonce = rand32();
-      const other = Keypair.generate();
-      const pda1 = shipmentPda(authority.publicKey, nonce);
-      const pda2 = shipmentPda(other.publicKey, nonce);
-      assert.notEqual(pda1.toBase58(), pda2.toBase58());
-    });
-  });
-
-  // Assignment ─────────────────────────────────────────────────────────────────
-
-  describe("assign_device / end_assignment", () => {
-    it("runs the assignment lifecycle: assign → reject duplicate → end → reassign with history", async () => {
-      const deviceId = makeDeviceId();
-      const pubkey = makePubkey();
-      const device = devicePda(deviceId);
-      await program.methods
-        .registerDevice(deviceId, pubkey)
-        .accounts({
-          device,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
-
-      const nonceA = rand32();
-      const shipmentA = shipmentPda(authority.publicKey, nonceA);
-      await program.methods
-        .createShipment(nonceA, rand32())
-        .accounts({
-          shipment: shipmentA,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
-
-      const assignment0 = assignmentPda(device, 0);
-      await program.methods
-        .assignDevice()
-        .accounts({
-          device,
-          shipment: shipmentA,
-          assignment: assignment0,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
-
-      let deviceAcct = await program.account.deviceRegistry.fetch(device);
-      assert.equal(deviceAcct.assignmentCount, 1);
-      assert.ok(deviceAcct.currentAssignment.equals(assignment0));
-
-      // Cannot reassign while active.
-      const nonceB = rand32();
-      const shipmentB = shipmentPda(authority.publicKey, nonceB);
-      await program.methods
-        .createShipment(nonceB, rand32())
-        .accounts({
-          shipment: shipmentB,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
-
-      const assignment1 = assignmentPda(device, 1);
-      try {
-        await program.methods
-          .assignDevice()
-          .accounts({
-            device,
-            shipment: shipmentB,
-            assignment: assignment1,
-            authority: authority.publicKey,
-            systemProgram: SystemProgram.programId,
-          })
-          .rpc();
-        assert.fail("expected DeviceAlreadyAssigned");
-      } catch (err: any) {
-        assert.match(err.toString(), /DeviceAlreadyAssigned/);
-      }
-
-      // End the first assignment.
-      await program.methods
-        .endAssignment()
-        .accounts({
-          device,
-          assignment: assignment0,
-          authority: authority.publicKey,
-        })
-        .rpc();
-
-      deviceAcct = await program.account.deviceRegistry.fetch(device);
-      assert.ok(deviceAcct.currentAssignment.equals(PublicKey.default));
-      const ended = await program.account.deviceAssignment.fetch(assignment0);
-      assert.notEqual(ended.endedAt.toNumber(), 0);
-
-      // Reassign to shipment B (sequence 1).
-      await program.methods
-        .assignDevice()
-        .accounts({
-          device,
-          shipment: shipmentB,
-          assignment: assignment1,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
-
-      deviceAcct = await program.account.deviceRegistry.fetch(device);
-      assert.equal(deviceAcct.assignmentCount, 2);
-      assert.ok(deviceAcct.currentAssignment.equals(assignment1));
-
-      const hist0 = await program.account.deviceAssignment.fetch(assignment0);
-      const hist1 = await program.account.deviceAssignment.fetch(assignment1);
-      assert.notEqual(hist0.endedAt.toNumber(), 0);
-      assert.equal(hist1.endedAt.toNumber(), 0);
-      assert.ok(hist0.shipment.equals(shipmentA));
-      assert.ok(hist1.shipment.equals(shipmentB));
-    });
-
-    it("getProgramAccounts finds all assignments for a shipment", async () => {
-      // "Show me every device that was ever on this shipment."
-      const nonce = rand32();
-      const shipment = shipmentPda(authority.publicKey, nonce);
-      await program.methods
-        .createShipment(nonce, rand32())
-        .accounts({
-          shipment,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
-
-      for (let i = 0; i < 2; i++) {
-        const deviceId = makeDeviceId();
-        const device = devicePda(deviceId);
-        await program.methods
-          .registerDevice(deviceId, makePubkey())
-          .accounts({
-            device,
-            authority: authority.publicKey,
-            systemProgram: SystemProgram.programId,
-          })
-          .rpc();
-
-        const assignment = assignmentPda(device, 0);
-        await program.methods
-          .assignDevice()
-          .accounts({
-            device,
-            shipment,
-            assignment,
-            authority: authority.publicKey,
-            systemProgram: SystemProgram.programId,
-          })
-          .rpc();
-      }
-
-      // Offset = 8 (discriminator) + 32 (device) → shipment field.
-      const assignments = await program.account.deviceAssignment.all([
-        { memcmp: { offset: 8 + 32, bytes: shipment.toBase58() } },
-      ]);
-
-      assert.equal(assignments.length, 2);
-      for (const a of assignments) {
-        assert.ok(a.account.shipment.equals(shipment));
-      }
+    it("logs the rent-exempt minimum for a 5-device shipment", async () => {
+      const ctx = await createShipment(5);
+      const info = await connection.getAccountInfo(ctx.shipment);
+      const rent = await connection.getMinimumBalanceForRentExemption(info!.data.length);
+      console.log(
+        `      5-device shipment: ${info!.data.length} bytes, rent-exempt minimum ${rent} lamports (${rent / 1e9} SOL)`
+      );
+      assert.equal(info!.lamports, rent);
     });
   });
 
-  // Proof ──────────────────────────────────────────────────────────────────────
+  // add_devices ──────────────────────────────────────────────────────────────
 
-  describe("submit_proof", () => {
-    it("accepts a dispatch, increments counts, sets last_commitment, no Proof PDA", async () => {
-      const ctx = await setupAssignedDevice();
-      const commitment = rand32();
-
-      await program.methods
-        .submitProof(commitment)
-        .accounts({
-          assignment: ctx.assignment,
-          shipment: ctx.shipment,
-          device: ctx.device,
-          submitter: authority.publicKey,
-        })
-        .rpc();
-
-      const shipmentAcct = await program.account.shipment.fetch(ctx.shipment);
-      const assignAcct = await program.account.deviceAssignment.fetch(ctx.assignment);
-      assert.equal(shipmentAcct.proofCount, 1);
-      assert.equal(assignAcct.proofCount, 1);
-      assert.deepEqual(shipmentAcct.lastCommitment, commitment);
-    });
-
-    it("assigns sequence in submission order across multiple dispatches", async () => {
-      const ctx = await setupAssignedDevice();
-      const N = 4;
-      let last: number[] = [];
-      for (let i = 0; i < N; i++) {
-        last = rand32();
-        await program.methods
-          .submitProof(last)
-          .accounts({
-            assignment: ctx.assignment,
-            shipment: ctx.shipment,
-            device: ctx.device,
-            submitter: authority.publicKey,
-          })
-          .rpc();
-      }
-      const shipmentAcct = await program.account.shipment.fetch(ctx.shipment);
-      assert.equal(shipmentAcct.proofCount, N);
-      assert.deepEqual(shipmentAcct.lastCommitment, last);
-    });
-
-    it("rejects a dispatch from an unauthorized submitter", async () => {
-      const ctx = await setupAssignedDevice();
-        const wrong = Keypair.generate();
-        await fundFromProvider(wrong.publicKey, 1e7); // 0.01 SOL, plenty for one failed tx
-
-      try {
-        await program.methods
-          .submitProof(rand32())
-          .accounts({
-            assignment: ctx.assignment,
-            shipment: ctx.shipment,
-            device: ctx.device,
-            submitter: wrong.publicKey,
-          })
-          .signers([wrong])
-          .rpc();
-        assert.fail("expected UnauthorizedSubmitter");
-      } catch (err: any) {
-        assert.match(err.toString(), /UnauthorizedSubmitter/);
-      }
-    });
-  });
-
-  // Close ──────────────────────────────────────────────────────────────────────
-
-  describe("close_shipment", () => {
-    it("closes a shipment and freezes proof_count in the event", async () => {
-      const ctx = await setupAssignedDevice();
-      for (let i = 0; i < 3; i++) {
-        await program.methods
-          .submitProof(rand32())
-          .accounts({
-            assignment: ctx.assignment,
-            shipment: ctx.shipment,
-            device: ctx.device,
-            submitter: authority.publicKey,
-          })
-          .rpc();
-      }
-
-      await program.methods
-        .closeShipment()
-        .accounts({ shipment: ctx.shipment, authority: authority.publicKey })
-        .rpc();
+  describe("add_devices", () => {
+    it("records devices and emits DeviceAdded per device", async () => {
+      const ctx = await createShipment(3);
+      const devices = [Keypair.generate(), Keypair.generate()];
+      const identities = [makeIdentity(0x02), makeIdentity(0x03)];
+      const sig = await addDevicesIx(ctx, devices, { identities }).signers(devices).rpc({ commitment: "confirmed" });
 
       const acct = await program.account.shipment.fetch(ctx.shipment);
-      assert.equal(acct.closed, true);
-      assert.equal(acct.proofCount, 3);
+      assert.equal(acct.devices.length, 2);
+      devices.forEach((d, i) => {
+        assert.ok(acct.devices[i].deviceKey.equals(d.publicKey));
+        assert.deepEqual(acct.devices[i].identityPubkey, identities[i]);
+        assert.equal(acct.devices[i].proofCount, 0);
+      });
+      assert.isFalse(acct.sealed);
+
+      const added = (await eventsOf(sig)).filter((e) => e.name === "deviceAdded");
+      assert.equal(added.length, 2);
+      assert.ok(added[1].data.deviceKey.equals(devices[1].publicKey));
+      assert.ok(added[1].data.shipment.equals(ctx.shipment));
     });
 
-    it("is one-way: a second close fails", async () => {
-      const ctx = await setupAssignedDevice();
-      await program.methods
-        .closeShipment()
-        .accounts({ shipment: ctx.shipment, authority: authority.publicKey })
-        .rpc();
-      try {
-        await program.methods
-          .closeShipment()
-          .accounts({ shipment: ctx.shipment, authority: authority.publicKey })
-          .rpc();
-        assert.fail("expected ShipmentClosed");
-      } catch (err: any) {
-        assert.match(err.toString(), /ShipmentClosed/);
+    it("rejects a signer that is not the provisioning authority", async () => {
+      const ctx = await createShipment(1);
+      const imposter = Keypair.generate();
+      const d = Keypair.generate();
+      await expectError(
+        () => addDevicesIx(ctx, [d], { provisioningAuthority: imposter.publicKey }).signers([imposter, d]).rpc(),
+        "ProvisioningAuthorityMismatch"
+      );
+    });
+
+    it("rejects a device account that does not sign (DeviceSignatureMissing)", async () => {
+      const ctx = await createShipment(2);
+      const [a, b] = [Keypair.generate(), Keypair.generate()];
+      await expectError(
+        () =>
+          addDevicesIx(ctx, [a, b], { signerFlags: [true, false] })
+            .signers([a])
+            .rpc(),
+        "DeviceSignatureMissing"
+      );
+    });
+
+    it("rejects when account count differs from key count", async () => {
+      const ctx = await createShipment(3);
+      const [a, b] = [Keypair.generate(), Keypair.generate()];
+      // Two identity keys, three accounts.
+      await expectError(
+        () =>
+          addDevicesIx(ctx, [a, b], { extraAccounts: [Keypair.generate().publicKey] })
+            .signers([a, b])
+            .rpc(),
+        "DeviceAccountCountMismatch"
+      );
+      // Two identity keys, one account.
+      await expectError(
+        () =>
+          addDevicesIx(ctx, [a], { identities: [makeIdentity(), makeIdentity()] })
+            .signers([a])
+            .rpc(),
+        "DeviceAccountCountMismatch"
+      );
+    });
+
+    it("rejects a wrong manifest commitment", async () => {
+      const ctx = await createShipment(1);
+      const d = Keypair.generate();
+      await expectError(() => addDevicesIx(ctx, [d], { manifest: rand32() }).signers([d]).rpc(), "ManifestMismatch");
+    });
+
+    it("rejects a duplicate within the call", async () => {
+      const ctx = await createShipment(3);
+      const d = Keypair.generate();
+      await expectError(() => addDevicesIx(ctx, [d, d]).signers([d]).rpc(), "DuplicateDeviceInCall");
+    });
+
+    it("rejects a device that is already listed", async () => {
+      const ctx = await createShipment(3);
+      const d = Keypair.generate();
+      await addDevices(ctx, [d]);
+      await expectError(() => addDevicesIx(ctx, [d]).signers([d]).rpc(), "DeviceAlreadyListed");
+    });
+
+    it("rejects exceeding the expected count (DeviceListFull)", async () => {
+      const ctx = await createShipment(3);
+      await addDevices(ctx, [Keypair.generate()]);
+      const more = [Keypair.generate(), Keypair.generate(), Keypair.generate()];
+      await expectError(() => addDevicesIx(ctx, more).signers(more).rpc(), "DeviceListFull");
+    });
+
+    it("rejects a bad identity-key prefix", async () => {
+      const ctx = await createShipment(1);
+      const d = Keypair.generate();
+      for (const prefix of [0x00, 0x04]) {
+        await expectError(
+          () =>
+            addDevicesIx(ctx, [d], { identities: [makeIdentity(prefix)] })
+              .signers([d])
+              .rpc(),
+          "InvalidIdentityKey"
+        );
       }
+    });
+
+    it("rejects an empty call", async () => {
+      const ctx = await createShipment(1);
+      await expectError(() => addDevicesIx(ctx, []).rpc(), "EmptyBatch");
+    });
+  });
+
+  // Auto-seal ────────────────────────────────────────────────────────────────
+
+  describe("auto-seal", () => {
+    it("seals when all 5 of 5 devices are added in one call", async () => {
+      const ctx = await createShipment(5);
+      const devices = Array.from({ length: 5 }, () => Keypair.generate());
+      const sig = await addDevices(ctx, devices);
+
+      const acct = await program.account.shipment.fetch(ctx.shipment);
+      assert.isTrue(acct.sealed);
+      assert.equal(acct.devices.length, 5);
+
+      const sealed = (await eventsOf(sig)).filter((e) => e.name === "shipmentSealed");
+      assert.equal(sealed.length, 1);
+      assert.equal(sealed[0].data.deviceCount, 5);
+      assert.ok(sealed[0].data.shipment.equals(ctx.shipment));
+    });
+
+    it("seals a 10-device shipment only on the call that reaches the count", async () => {
+      const ctx = await createShipment(10);
+      const devices = Array.from({ length: 10 }, () => Keypair.generate());
+
+      const sig1 = await addDevices(ctx, devices.slice(0, 5));
+      assert.isFalse((await program.account.shipment.fetch(ctx.shipment)).sealed);
+      assert.equal((await eventsOf(sig1)).filter((e) => e.name === "shipmentSealed").length, 0);
+
+      const sig2 = await addDevices(ctx, devices.slice(5));
+      const acct = await program.account.shipment.fetch(ctx.shipment);
+      assert.isTrue(acct.sealed);
+      assert.equal(acct.devices.length, 10);
+      assert.equal((await eventsOf(sig2)).filter((e) => e.name === "shipmentSealed").length, 1);
+    });
+
+    it("rejects any add_devices after sealing", async () => {
+      const ctx = await sealedShipment(2);
+      const d = Keypair.generate();
+      await expectError(() => addDevicesIx(ctx, [d]).signers([d]).rpc(), "ShipmentSealed");
+    });
+  });
+
+  // Measurements ─────────────────────────────────────────────────────────────
+
+  describe("measure transaction limits", () => {
+    // Worst case for both: a fee payer separate from the other signers.
+    let feePayer: Keypair;
+    before(async () => {
+      feePayer = Keypair.generate();
+      await fund(feePayer.publicKey, 1e9);
+    });
+
+    it("MAX_DEVICES_PER_ADD fits one transaction", async () => {
+      const ctx = await createShipment(MAX_DEVICES);
+      let measured = 0;
+      for (let n = 1; n <= MAX_DEVICES; n++) {
+        const devices = Array.from({ length: n }, () => Keypair.generate());
+        const ix = await addDevicesIx(ctx, devices).instruction();
+        if ((await txSize(feePayer.publicKey, [ix])) > PACKET_DATA_SIZE) break;
+        measured = n;
+      }
+      console.log(
+        `      add_devices: at most ${measured} devices per transaction (MAX_DEVICES_PER_ADD = ${MAX_DEVICES_PER_ADD})`
+      );
+      assert.isAtMost(MAX_DEVICES_PER_ADD, measured);
+
+      // Send one at the limit for real.
+      const devices = Array.from({ length: MAX_DEVICES_PER_ADD }, () => Keypair.generate());
+      const ix = await addDevicesIx(ctx, devices).instruction();
+      const sig = await sendWith(feePayer, [provisioner, ...devices], [ix]);
+      const cu = await computeUnitsOf(sig);
+      console.log(
+        `      add_devices with ${MAX_DEVICES_PER_ADD} devices: ${await txSize(feePayer.publicKey, [
+          ix,
+        ])} bytes, ${cu} CU`
+      );
+      assert.isBelow(cu, DEFAULT_CU_LIMIT);
+      assert.equal((await program.account.shipment.fetch(ctx.shipment)).devices.length, MAX_DEVICES_PER_ADD);
+    });
+
+    it("MAX_PROOFS_PER_TX fits one transaction and the compute budget", async () => {
+      // A full 32-device shipment: the largest account the handler reads and writes.
+      const ctx = await sealedShipment(MAX_DEVICES);
+      const device = ctx.devices[MAX_DEVICES - 1];
+
+      let measured = 0;
+      for (let n = 1; n <= 64; n++) {
+        const entries = makeEntries({ ...ctx }, n);
+        const ix = await submitProofsIx(ctx, device.publicKey, entries).instruction();
+        if ((await txSize(feePayer.publicKey, [ix])) > PACKET_DATA_SIZE) break;
+        measured = n;
+      }
+      console.log(
+        `      submit_proofs: at most ${measured} proofs per transaction by size (MAX_PROOFS_PER_TX = ${MAX_PROOFS_PER_TX})`
+      );
+      assert.isAtMost(MAX_PROOFS_PER_TX, measured);
+
+      const entries = makeEntries(ctx, MAX_PROOFS_PER_TX);
+      const ix = await submitProofsIx(ctx, device.publicKey, entries).instruction();
+      const sig = await sendWith(feePayer, [device], [ix]);
+      const cu = await computeUnitsOf(sig);
+      console.log(
+        `      submit_proofs with ${MAX_PROOFS_PER_TX} proofs: ${await txSize(feePayer.publicKey, [
+          ix,
+        ])} bytes, ${cu} CU`
+      );
+      assert.isBelow(cu, DEFAULT_CU_LIMIT);
+      assert.equal((await program.account.shipment.fetch(ctx.shipment)).proofCount, MAX_PROOFS_PER_TX);
+    });
+
+    it("rejects one proof over MAX_PROOFS_PER_TX (TooManyProofs)", async function () {
+      const ctx = await sealedShipment(1);
+      const entries = makeEntries(ctx, MAX_PROOFS_PER_TX + 1);
+      const ix = await submitProofsIx(ctx, ctx.devices[0].publicKey, entries).instruction();
+      if ((await txSize(wallet.publicKey, [ix])) > PACKET_DATA_SIZE) this.skip(); // can't even be sent
+      await expectError(() => submitProofs(ctx, ctx.devices[0], entries), "TooManyProofs");
+    });
+  });
+
+  // submit_proofs ────────────────────────────────────────────────────────────
+
+  describe("submit_proofs", () => {
+    it("accepts a batch, updates counters and emits one event per proof", async () => {
+      const ctx = await sealedShipment(3);
+      const device = ctx.devices[1];
+      const entries = makeEntries(ctx, 4);
+      entries[2].devicesInAgreement = 2;
+      const sig = await submitProofs(ctx, device, entries);
+
+      const acct = await program.account.shipment.fetch(ctx.shipment);
+      assert.equal(acct.proofCount, 4);
+      assert.equal(acct.devices[1].proofCount, 4);
+      assert.equal(acct.devices[0].proofCount, 0);
+      assert.deepEqual(acct.lastCommitment, entries[3].commitment);
+      assert.equal(acct.lastProofTimestamp.toString(), entries[3].timestamp.toString());
+
+      const evs = (await eventsOf(sig)).filter((e) => e.name === "proofSubmitted");
+      assert.equal(evs.length, 4);
+      evs.forEach((ev, i) => {
+        assert.equal(ev.data.sequence, i);
+        assert.ok(ev.data.deviceKey.equals(device.publicKey));
+        assert.deepEqual(ev.data.commitment, entries[i].commitment);
+        assert.equal(ev.data.timestamp.toString(), entries[i].timestamp.toString());
+        assert.equal(ev.data.devicesReporting, entries[i].devicesReporting);
+        assert.equal(ev.data.devicesInAgreement, entries[i].devicesInAgreement);
+      });
+      assert.deepEqual(Buffer.from(evs[3].data.chainHashAfter), Buffer.from(acct.chainHash));
+    });
+
+    it("rejects proofs on an unsealed shipment", async () => {
+      const ctx = await createShipment(2);
+      await addDevices(ctx, [Keypair.generate()]);
+      await expectError(() => submitProofs(ctx, ctx.devices[0], makeEntries(ctx, 1)), "ShipmentNotSealed");
+    });
+
+    it("rejects proofs from an unlisted signer", async () => {
+      const ctx = await sealedShipment(2);
+      await expectError(() => submitProofs(ctx, Keypair.generate(), makeEntries(ctx, 1)), "UnknownDevice");
+    });
+
+    it("rejects proofs after close", async () => {
+      const ctx = await sealedShipment(1);
+      await closeShipment(ctx);
+      await expectError(() => submitProofs(ctx, ctx.devices[0], makeEntries(ctx, 1)), "ShipmentClosed");
+    });
+
+    it("rejects a timestamp equal to or before the last, within and across transactions", async () => {
+      const ctx = await sealedShipment(2);
+      const [a, b] = ctx.devices;
+
+      // Within one batch.
+      const dup = makeEntries(ctx, 2);
+      dup[1].timestamp = dup[0].timestamp;
+      await expectError(() => submitProofs(ctx, a, dup), "TimestampNotIncreasing");
+
+      // Across transactions (and devices).
+      const first = makeEntries(ctx, 1);
+      await submitProofs(ctx, a, first);
+      const equal = makeEntries(ctx, 1);
+      equal[0].timestamp = first[0].timestamp;
+      await expectError(() => submitProofs(ctx, b, equal), "TimestampNotIncreasing");
+      const earlier = makeEntries(ctx, 1);
+      earlier[0].timestamp = first[0].timestamp.subn(1);
+      await expectError(() => submitProofs(ctx, b, earlier), "TimestampNotIncreasing");
+
+      // A later one is fine, and the sequence continues.
+      const sig = await submitProofs(ctx, b, makeEntries(ctx, 1));
+      const ev = (await eventsOf(sig)).find((e) => e.name === "proofSubmitted")!;
+      assert.equal(ev.data.sequence, 1);
+    });
+
+    it("rejects a timestamp later than the block time", async () => {
+      const ctx = await sealedShipment(1);
+      const entries = makeEntries(ctx, 1);
+      entries[0].timestamp = new BN(Math.floor(Date.now() / 1000) + 3600);
+      await expectError(() => submitProofs(ctx, ctx.devices[0], entries), "TimestampInFuture");
+    });
+
+    it("rejects devices_in_agreement > devices_reporting, or reporting > expected", async () => {
+      const ctx = await sealedShipment(3);
+      const e1 = makeEntries(ctx, 1);
+      e1[0].devicesReporting = 2;
+      e1[0].devicesInAgreement = 3;
+      await expectError(() => submitProofs(ctx, ctx.devices[0], e1), "InvalidReportCounts");
+      const e2 = makeEntries(ctx, 1);
+      e2[0].devicesReporting = 4;
+      e2[0].devicesInAgreement = 1;
+      await expectError(() => submitProofs(ctx, ctx.devices[0], e2), "InvalidReportCounts");
+    });
+
+    it("rejects an empty batch", async () => {
+      const ctx = await sealedShipment(1);
+      await expectError(() => submitProofs(ctx, ctx.devices[0], []), "EmptyBatch");
+    });
+
+    it("a rejected batch changes nothing", async () => {
+      const ctx = await sealedShipment(1);
+      const before = await program.account.shipment.fetch(ctx.shipment);
+      const entries = makeEntries(ctx, 3);
+      entries[2].timestamp = new BN(Math.floor(Date.now() / 1000) + 3600);
+      await expectError(() => submitProofs(ctx, ctx.devices[0], entries), "TimestampInFuture");
+      const after = await program.account.shipment.fetch(ctx.shipment);
+      assert.equal(after.proofCount, before.proofCount);
+      assert.deepEqual(after.chainHash, before.chainHash);
+      assert.equal(after.lastProofTimestamp.toString(), before.lastProofTimestamp.toString());
+    });
+  });
+
+  // close_shipment ───────────────────────────────────────────────────────────
+
+  describe("close_shipment", () => {
+    it("closes an unsealed shipment; it then can't be sealed or receive proofs", async () => {
+      const ctx = await createShipment(2);
+      await addDevices(ctx, [Keypair.generate()]);
+      await closeShipment(ctx);
+      assert.isTrue((await program.account.shipment.fetch(ctx.shipment)).closed);
+
+      const d = Keypair.generate();
+      await expectError(() => addDevicesIx(ctx, [d]).signers([d]).rpc(), "ShipmentClosed");
+      // Still unsealed, so proofs are refused on that ground first.
+      await expectError(() => submitProofs(ctx, ctx.devices[0], makeEntries(ctx, 1)), "ShipmentNotSealed");
+    });
+
+    it("is one-way and emits the final proof count", async () => {
+      const ctx = await sealedShipment(1);
+      await submitProofs(ctx, ctx.devices[0], makeEntries(ctx, 3));
+      const listener = new Promise<any>((resolve) => {
+        const id = program.addEventListener("shipmentClosed", (ev) => {
+          if (ev.shipment.equals(ctx.shipment)) {
+            program.removeEventListener(id);
+            resolve(ev);
+          }
+        });
+      });
+      await closeShipment(ctx);
+      assert.equal((await listener).proofCount, 3);
+      await expectError(() => closeShipment(ctx), "ShipmentClosed");
     });
 
     it("rejects close from a non-authority signer", async () => {
-      const ctx = await setupAssignedDevice();
-        const wrong = Keypair.generate();
-        await fundFromProvider(wrong.publicKey, 1e7); // 0.01 SOL, plenty for one failed tx
-
-      try {
-        await program.methods
+      const ctx = await createShipment(1);
+      const other = Keypair.generate();
+      await expectFailure(() =>
+        program.methods
           .closeShipment()
-          .accounts({ shipment: ctx.shipment, authority: wrong.publicKey })
-          .signers([wrong])
-          .rpc();
-        assert.fail("expected has_one constraint violation");
-      } catch (err: any) {
-        // Anchor's has_one violation surfaces as a constraint error.
-        assert.match(err.toString(), /ConstraintHasOne|has_one|2001/i);
-      }
-    });
-
-    it("rejects submit_proof after close", async () => {
-      const ctx = await setupAssignedDevice();
-      await program.methods
-        .closeShipment()
-        .accounts({ shipment: ctx.shipment, authority: authority.publicKey })
-        .rpc();
-      try {
-        await program.methods
-          .submitProof(rand32())
-          .accounts({
-            assignment: ctx.assignment,
-            shipment: ctx.shipment,
-            device: ctx.device,
-            submitter: authority.publicKey,
-          })
-          .rpc();
-        assert.fail("expected ShipmentClosed");
-      } catch (err: any) {
-        assert.match(err.toString(), /ShipmentClosed/);
-      }
-    });
-
-    it("allows end_assignment after close (devices can be freed)", async () => {
-      const ctx = await setupAssignedDevice();
-      await program.methods
-        .closeShipment()
-        .accounts({ shipment: ctx.shipment, authority: authority.publicKey })
-        .rpc();
-      // Should succeed — end_assignment does not depend on shipment.closed.
-      await program.methods
-        .endAssignment()
-        .accounts({
-          device: ctx.device,
-          assignment: ctx.assignment,
-          authority: authority.publicKey,
-        })
-        .rpc();
-      const deviceAcct = await program.account.deviceRegistry.fetch(ctx.device);
-      assert.ok(deviceAcct.currentAssignment.equals(PublicKey.default));
-    });
-
-    it("rejects assign_device after close", async () => {
-      const ctx = await setupAssignedDevice();
-      await program.methods
-        .closeShipment()
-        .accounts({ shipment: ctx.shipment, authority: authority.publicKey })
-        .rpc();
-
-      const newDeviceId = makeDeviceId();
-      const newDevice = devicePda(newDeviceId);
-      await program.methods
-        .registerDevice(newDeviceId, makePubkey())
-        .accounts({
-          device: newDevice,
-          authority: authority.publicKey,
-          systemProgram: SystemProgram.programId,
-        })
-        .rpc();
-
-      const newAssignment = assignmentPda(newDevice, 0);
-      try {
-        await program.methods
-          .assignDevice()
-          .accounts({
-            device: newDevice,
-            shipment: ctx.shipment,
-            assignment: newAssignment,
-            authority: authority.publicKey,
-            systemProgram: SystemProgram.programId,
-          })
-          .rpc();
-        assert.fail("expected ShipmentClosed");
-      } catch (err: any) {
-        assert.match(err.toString(), /ShipmentClosed/);
-      }
+          .accountsPartial({ shipment: ctx.shipment, authority: other.publicKey })
+          .signers([other])
+          .rpc()
+      );
     });
   });
 
-  // Hash chain ───────────────────────────────────────────────────────────────────
+  // Chain hash ───────────────────────────────────────────────────────────────
 
   describe("chain_hash", () => {
-    it("test_chain_hash_genesis: genesis equals SHA256(domain || pda || created_at)", async () => {
-      const ctx = await setupAssignedDevice();
-      const acct = await program.account.shipment.fetch(ctx.shipment);
-      const expected = genesisChainHash(ctx.shipment, acct.createdAt);
-      assert.deepEqual(Buffer.from(acct.chainHash), expected);
-    });
-
-    it("test_chain_hash_single_proof: chain folds one commitment at sequence 0", async () => {
-      const ctx = await setupAssignedDevice();
-      const before = await program.account.shipment.fetch(ctx.shipment);
-      const genesis = genesisChainHash(ctx.shipment, before.createdAt);
-
-      const commitment = rand32();
-      await submitProof(ctx, commitment);
-
-      const after = await program.account.shipment.fetch(ctx.shipment);
-      const expected = foldProof(genesis, commitment, 0);
-      assert.deepEqual(Buffer.from(after.chainHash), expected);
-    });
-
-    it("test_chain_hash_multiple_proofs: chain matches a client-side replay of N=5", async () => {
-      const ctx = await setupAssignedDevice();
+    it("recomputes from genesis and the emitted events, across devices and transactions", async () => {
+      const ctx = await sealedShipment(3);
       const acct0 = await program.account.shipment.fetch(ctx.shipment);
+      const sigs = [
+        await submitProofs(ctx, ctx.devices[0], makeEntries(ctx, 3)),
+        await submitProofs(ctx, ctx.devices[2], makeEntries(ctx, 2)),
+        await submitProofs(ctx, ctx.devices[1], makeEntries(ctx, 4)),
+      ];
 
-      let expected = genesisChainHash(ctx.shipment, acct0.createdAt);
-      const N = 5;
-      for (let seq = 0; seq < N; seq++) {
-        const commitment = rand32();
-        await submitProof(ctx, commitment);
-        expected = foldProof(expected, commitment, seq);
+      let h = genesisHash(ctx.shipment, acct0.createdAt);
+      let seq = 0;
+      for (const sig of sigs) {
+        for (const ev of (await eventsOf(sig)).filter((e) => e.name === "proofSubmitted")) {
+          assert.equal(ev.data.sequence, seq);
+          h = fold(h, ev.data.commitment, ev.data.sequence, ev.data.deviceKey, ev.data.timestamp);
+          assert.deepEqual(Buffer.from(ev.data.chainHashAfter), h);
+          seq++;
+        }
       }
-
       const acct = await program.account.shipment.fetch(ctx.shipment);
-      assert.equal(acct.proofCount, N);
-      assert.deepEqual(Buffer.from(acct.chainHash), expected);
+      assert.equal(acct.proofCount, 9);
+      assert.deepEqual(Buffer.from(acct.chainHash), h);
     });
 
-    it("test_chain_hash_order_dependency: same commitments in different order → different final hash", async () => {
-      const a = await setupAssignedDevice();
-      const b = await setupAssignedDevice();
+    it("swapping two proofs or changing the submitting device gives a different hash", async () => {
+      const ctx = await sealedShipment(2);
+      const acct0 = await program.account.shipment.fetch(ctx.shipment);
+      const entries = makeEntries(ctx, 2);
+      await submitProofs(ctx, ctx.devices[0], entries);
+      const onChain = Buffer.from((await program.account.shipment.fetch(ctx.shipment)).chainHash);
 
-      const c1 = rand32();
-      const c2 = rand32();
+      const g = genesisHash(ctx.shipment, acct0.createdAt);
+      const replay = (device: PublicKey, order: Entry[]) =>
+        order.reduce((h, e, i) => fold(h, e.commitment, i, device, e.timestamp), g);
 
-      await submitProof(a, c1);
-      await submitProof(a, c2);
-
-      await submitProof(b, c2);
-      await submitProof(b, c1);
-
-      const acctA = await program.account.shipment.fetch(a.shipment);
-      const acctB = await program.account.shipment.fetch(b.shipment);
-
-      assert.notDeepEqual(Buffer.from(acctA.chainHash), Buffer.from(acctB.chainHash));
-
-      // And each independently matches its own ordered client-side replay,
-      // confirming the difference is driven by the folded sequence, not noise.
-      const genA = genesisChainHash(a.shipment, acctA.createdAt);
-      const expectedA = foldProof(foldProof(genA, c1, 0), c2, 1);
-      assert.deepEqual(Buffer.from(acctA.chainHash), expectedA);
-
-      const genB = genesisChainHash(b.shipment, acctB.createdAt);
-      const expectedB = foldProof(foldProof(genB, c2, 0), c1, 1);
-      assert.deepEqual(Buffer.from(acctB.chainHash), expectedB);
-    });
-
-    it("emits chain_hash_after on ProofSubmitted matching the stored chain hash", async () => {
-      const ctx = await setupAssignedDevice();
-
-      const listener = new Promise<any>((resolve) => {
-        const id = program.addEventListener("proofSubmitted", (ev) => {
-          program.removeEventListener(id);
-          resolve(ev);
-        });
-      });
-
-      await submitProof(ctx, rand32());
-      const ev = await listener;
-
-      const acct = await program.account.shipment.fetch(ctx.shipment);
-      assert.deepEqual(Buffer.from(ev.chainHashAfter), Buffer.from(acct.chainHash));
+      assert.deepEqual(replay(ctx.devices[0].publicKey, entries), onChain);
+      const swapped = [
+        { ...entries[0], commitment: entries[1].commitment },
+        { ...entries[1], commitment: entries[0].commitment },
+      ];
+      assert.notDeepEqual(replay(ctx.devices[0].publicKey, swapped), onChain);
+      assert.notDeepEqual(replay(ctx.devices[1].publicKey, entries), onChain);
     });
   });
 
-  // Attestation ──────────────────────────────────────────────────────────────────
+  // Attestations ─────────────────────────────────────────────────────────────
 
   describe("attest_shipment_verification", () => {
-    it("test_attest_closed_shipment: records the attestation with correct fields", async () => {
-      const ctx = await setupClosedShipment();
-      const acctBefore = await program.account.shipment.fetch(ctx.shipment);
-      const chainHash = acctBefore.chainHash;
+    async function closedShipment() {
+      const ctx = await sealedShipment(1);
+      await submitProofs(ctx, ctx.devices[0], makeEntries(ctx, 2));
+      await closeShipment(ctx);
+      return ctx;
+    }
 
+    it("records the attestation with correct fields", async () => {
+      const ctx = await closedShipment();
+      const chainHash = (await program.account.shipment.fetch(ctx.shipment)).chainHash;
       await attest(ctx.shipment, chainHash, { passed: {} });
 
       const acct = await program.account.shipment.fetch(ctx.shipment);
       assert.equal(acct.attestations.length, 1);
       const att = acct.attestations[0];
-      assert.ok(att.verifier.equals(authority.publicKey));
+      assert.ok(att.verifier.equals(wallet.publicKey));
       assert.deepEqual(att.chainHashAtVerification, chainHash);
       assert.deepEqual(att.outcome, { passed: {} });
       assert.ok(att.verifiedAt.toNumber() > 0);
     });
 
-    it("test_attest_open_shipment_fails: rejects with ShipmentNotClosed", async () => {
-      const ctx = await setupAssignedDevice(); // not closed
+    it("rejects attesting an open shipment", async () => {
+      const ctx = await sealedShipment(1);
       const acct = await program.account.shipment.fetch(ctx.shipment);
-      try {
-        await attest(ctx.shipment, acct.chainHash, { passed: {} });
-        assert.fail("expected ShipmentNotClosed");
-      } catch (err: any) {
-        assert.match(err.toString(), /ShipmentNotClosed/);
-      }
+      await expectError(() => attest(ctx.shipment, acct.chainHash, { passed: {} }), "ShipmentNotClosed");
     });
 
-    it("test_multiple_attestations_different_verifiers: both attestations are present", async () => {
-      const ctx = await setupClosedShipment();
-      const acct = await program.account.shipment.fetch(ctx.shipment);
-      const chainHash = acct.chainHash;
-
-      const v1 = Keypair.generate();
-      const v2 = Keypair.generate();
-      await fundFromProvider(v1.publicKey, 1e7);
-      await fundFromProvider(v2.publicKey, 1e7);
-
-      await attest(ctx.shipment, chainHash, { passed: {} }, v1);
-      await attest(ctx.shipment, chainHash, { failedExcursion: {} }, v2);
-
-      const after = await program.account.shipment.fetch(ctx.shipment);
-      assert.equal(after.attestations.length, 2);
-      const verifiers = after.attestations.map((a: any) => a.verifier.toBase58());
-      assert.include(verifiers, v1.publicKey.toBase58());
-      assert.include(verifiers, v2.publicKey.toBase58());
-    });
-
-    it("test_attestation_capacity_limit: 8 succeed, the 9th fails", async () => {
-      const ctx = await setupClosedShipment();
-      const acct = await program.account.shipment.fetch(ctx.shipment);
-      const chainHash = acct.chainHash;
-
-      // No dedup by verifier — the same signer may attest repeatedly.
-      for (let i = 0; i < 8; i++) {
-        await attest(ctx.shipment, chainHash, { passed: {} });
+    it(`accepts ${3} attestations from different verifiers; the 4th fails`, async () => {
+      assert.equal(MAX_ATTESTATIONS, 3);
+      const ctx = await closedShipment();
+      const chainHash = (await program.account.shipment.fetch(ctx.shipment)).chainHash;
+      for (let i = 0; i < MAX_ATTESTATIONS; i++) {
+        const v = Keypair.generate();
+        await fund(v.publicKey, 1e7);
+        await attest(ctx.shipment, chainHash, { passed: {} }, v);
       }
-      const full = await program.account.shipment.fetch(ctx.shipment);
-      assert.equal(full.attestations.length, 8);
-
-      try {
-        await attest(ctx.shipment, chainHash, { passed: {} });
-        assert.fail("expected AttestationCapacityExceeded");
-      } catch (err: any) {
-        assert.match(err.toString(), /AttestationCapacityExceeded/);
-      }
-    });
-
-    it("test_attestation_records_chain_hash: stored chain_hash matches the shipment's chain_hash", async () => {
-      const ctx = await setupClosedShipment(3);
-      const acct = await program.account.shipment.fetch(ctx.shipment);
-      const chainHash = acct.chainHash;
-
-      await attest(ctx.shipment, chainHash, { inconclusive: {} });
-
-      const after = await program.account.shipment.fetch(ctx.shipment);
-      assert.deepEqual(after.attestations[0].chainHashAtVerification, after.chainHash);
-      assert.deepEqual(after.attestations[0].chainHashAtVerification, chainHash);
+      assert.equal((await program.account.shipment.fetch(ctx.shipment)).attestations.length, MAX_ATTESTATIONS);
+      await expectError(() => attest(ctx.shipment, chainHash, { inconclusive: {} }), "AttestationCapacityExceeded");
     });
   });
 });
