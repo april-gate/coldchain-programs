@@ -1,5 +1,6 @@
 # Changelog
 
+- 2026-12-11 — Build for **SBPF v3** (required for deploys since SIMD-0500): Agave CLI 4.4.2, platform-tools v1.57 (`anchor build --tools-version v1.57`), `anchor-lang` 0.32.3, `solana-sha256-hasher` 3.1.0 (`sha2` feature for off-chain builds). Deployed to devnet as `APRN34enDv9Z92qYjqJTcPfeURxTDQ1hjAZdn5oC6iUP` with the IDL on-chain (IDL account `7AhU82XnBpNEQ8Nks4QNyBqFkUPPqvV4DaySi6Y4kupC`).
 - 2026-12-10 — **New release, new program ID `APRN34enDv9Z92qYjqJTcPfeURxTDQ1hjAZdn5oC6iUP`** (the old devnet program `APRBVwwJ…` keeps the old layout; no migration). Device keys now live inside the `Shipment` account; `DeviceRegistry`, `DeviceAssignment`, `register_device`, `assign_device`, `end_assignment` and `submit_proof` are removed.
   - New `Config` singleton with the provisioning authority (`initialize_config`, signed by the upgrade authority; `set_provisioning_authority`).
   - `create_shipment` takes `expected_device_count` (1..=32) and sizes the account for it.

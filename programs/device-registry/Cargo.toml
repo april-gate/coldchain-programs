@@ -21,11 +21,16 @@ custom-panic = []
 
 
 [dependencies]
-anchor-lang = "0.32.1"
-# SHA-256 (hashv) for the on-chain integrity hash chain. Anchor 0.32 no longer
-# re-exports a `hash` module under `solana_program`, so the hasher is pulled in
-# directly. Pinned to the version already resolved transitively.
-solana-sha256-hasher = "2.3.0"
+anchor-lang = "0.32.3"
+# SHA-256 (hashv) for the integrity hash chain. Anchor 0.32 no longer re-exports
+# a `hash` module under `solana_program`, so the hasher is pulled in directly.
+# 3.x declares the sol_sha256 syscall the SBPFv3 way (static syscalls).
+solana-sha256-hasher = "3.1.0"
+
+# Off-chain (host unit tests, off-chain verifiers using logic::fold_chain_hash),
+# 3.x computes SHA-256 only with its `sha2` feature; on-chain it uses the syscall.
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+solana-sha256-hasher = { version = "3.1.0", features = ["sha2"] }
 
 
 [lints.rust]

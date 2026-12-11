@@ -104,8 +104,10 @@ A shipment that never seals can never accept proofs; close it and create a repla
 ### Prerequisites
 
 - Rust + Cargo
-- [Solana CLI](https://docs.solanalabs.com/cli/install) (Anza Agave 3.x, platform-tools v1.52+)
-- [Anchor](https://www.anchor-lang.com/docs/installation) 0.32+
+- [Solana CLI](https://docs.anza.xyz/cli/install) (Anza Agave 4.4.2+; ships `cargo-build-sbf` 4.5 with platform-tools v1.57)
+- [Anchor](https://www.anchor-lang.com/docs/installation) CLI and `anchor-lang` 0.32.3
+
+The program must be built for **SBPF v3**. Since SIMD-0500 (devnet 2026-12-02, mainnet 2026-12-10), clusters reject deploys, upgrades and finalization (`--final`) of SBPF v0, v1 and v2 programs with `invalid account data for instruction` (`Detected sbpf_version required by the executable which are not enabled`).
 - Node.js 18+ and Yarn
 
 ### Build
@@ -116,7 +118,13 @@ Anchor expects the program keypair at `target/deploy/device_registry-keypair.jso
 yarn install
 mkdir -p target/deploy
 cp APRN34enDv9Z92qYjqJTcPfeURxTDQ1hjAZdn5oC6iUP.json target/deploy/device_registry-keypair.json
-anchor build
+anchor build --tools-version v1.57
+```
+
+`--tools-version v1.57` is required: Anchor 0.32.3 defaults to platform-tools v1.51.1, whose Cargo (1.84) can't read current dependency manifests, and v3 needs platform-tools v1.56+. The build targets SBPF v3 by default. To confirm:
+
+```bash
+~/.cache/solana/v1.57/platform-tools/llvm/bin/llvm-readelf -h target/deploy/device_registry.so | grep Flags   # 0x3
 ```
 
 Verify the program ID matches:
@@ -137,17 +145,34 @@ cargo test -p device-registry --lib
 Integration tests against an ephemeral local validator (the program is deployed upgradeable, with the wallet as upgrade authority, so `initialize_config` can run):
 
 ```bash
-anchor test
+anchor build --tools-version v1.57 && anchor test --skip-build
 ```
+
+(`anchor test` can't pass `--tools-version` to its own build step, so build first and skip it.)
 
 The suite covers config initialization and rotation, shipment sizing, every `add_devices` rejection, auto-seal (one call and two calls), every `submit_proofs` rejection, close, a full off-chain recomputation of `chain_hash` from events, attestation capacity, and measures the per-transaction limits and the rent for a 5-device shipment.
 
 ### Deploy to devnet
 
 ```bash
-solana config set --url devnet
-anchor deploy --provider.cluster devnet      # deploys upgradable; your wallet is the upgrade authority
+anchor build --tools-version v1.57            # SBPF v3 binary + IDL
+anchor deploy --provider.cluster devnet       # deploys upgradable and uploads the IDL; your wallet is the upgrade authority
+anchor idl fetch APRN34enDv9Z92qYjqJTcPfeURxTDQ1hjAZdn5oC6iUP --provider.cluster devnet   # check the on-chain IDL
 ```
+
+Then initialize `Config` once (signed by the upgrade authority; the provisioning authority defaults to the same wallet), and optionally run the full flow once (create → `add_devices` with 5 co-signers → auto-seal → batched proofs → close → attest, with an off-chain `chain_hash` check):
+
+```bash
+export TS_NODE_PROJECT=tsconfig.json ANCHOR_PROVIDER_URL=https://api.devnet.solana.com ANCHOR_WALLET=~/.config/solana/AprilGate/wallet.json
+node --no-experimental-strip-types -r ts-node/register -e 'require("./scripts/initialize-config.ts")'   # PROVISIONING_AUTHORITY=<pubkey> to use another key
+node --no-experimental-strip-types -r ts-node/register -e 'require("./scripts/devnet-flow.ts")'
+```
+
+(The scripts are loaded through `ts-node/register` because `package.json` is `"type": "module"` and Node 24 would otherwise try to run the `.ts` files itself.)
+
+**Clients:** use `"confirmed"` commitment for the `Connection` itself, not only for the provider options. With Anchor's default `"processed"`, transactions sent to devnet fail with `Blockhash not found`.
+
+If a deploy fails after the upload, the CLI leaves a buffer holding the rent. List it with `solana program show --buffers`, then either finish from it (`solana program deploy --buffer <BUFFER> --program-id target/deploy/device_registry-keypair.json`) or reclaim it (`solana program close <BUFFER>`).
 
 Then, once, call `initialize_config` from the upgrade-authority wallet with April Gate's provisioning key. The full flow is: `create_shipment` → `add_devices` (with every device co-signing) → auto-seal → `submit_proofs` → `close_shipment` → `attest_shipment_verification`.
 
