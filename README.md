@@ -83,6 +83,19 @@ chain_hash = SHA256(prev ‖ commitment ‖ sequence_le(u32) ‖ device_key ‖ 
 
 `sequence` is the shipment's `proof_count` before the proof (0 for the first). `commitment` is an opaque 32-byte value produced off-chain; the program does not interpret it.
 
+## IDL
+
+The program's interface is published in two places:
+
+- **In this repo:** [`idl/device_registry.json`](idl/device_registry.json) (Anchor IDL) and [`idl/device_registry.ts`](idl/device_registry.ts) (TypeScript types). Copied from `target/` after each build that changes the interface; they match the program deployed on devnet.
+- **On-chain:** `anchor idl fetch APRN34enDv9Z92qYjqJTcPfeURxTDQ1hjAZdn5oC6iUP --provider.cluster devnet`
+
+After changing the interface, rebuild, redeploy (`anchor deploy` also upgrades the on-chain IDL) and refresh the copies:
+
+```bash
+cp target/idl/device_registry.json target/types/device_registry.ts idl/
+```
+
 ## Instructions
 
 | Instruction | Signers | Purpose |
