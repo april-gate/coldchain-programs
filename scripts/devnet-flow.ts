@@ -98,6 +98,7 @@ async function main() {
       timestamp: new BN(ts++),
       devicesReporting: DEVICES,
       devicesInAgreement: DEVICES - 1,
+      integrityFlag: 0,
     }));
   const proofSigs: string[] = [];
   for (const [device, n] of [

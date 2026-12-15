@@ -759,6 +759,11 @@ export type DeviceRegistry = {
       "code": 6022,
       "name": "emptyBatch",
       "msg": "Batch is empty"
+    },
+    {
+      "code": 6023,
+      "name": "invalidIntegrityFlag",
+      "msg": "Invalid integrity flag: must be 0 or 1"
     }
   ],
   "types": [
@@ -854,7 +859,12 @@ export type DeviceRegistry = {
     {
       "name": "proofEntry",
       "docs": [
-        "One proof in a `submit_proofs` batch."
+        "One proof in a `submit_proofs` batch: one round of the shipment.",
+        "",
+        "`devices_reporting`, `devices_in_agreement` and `integrity_flag` are facts",
+        "the program records without judging them. It checks only that they are",
+        "well-formed; whether a round is compliant is decided by a reader applying",
+        "the rule in the shipment's committed config."
       ],
       "type": {
         "kind": "struct",
@@ -882,14 +892,22 @@ export type DeviceRegistry = {
           {
             "name": "devicesReporting",
             "docs": [
-              "Devices that reported in this interval."
+              "NR: devices that responded this round. `<= expected_device_count`."
             ],
             "type": "u8"
           },
           {
             "name": "devicesInAgreement",
             "docs": [
-              "Devices whose readings agreed. `<= devices_reporting`."
+              "NC: devices that were compliant this round. `<= devices_reporting`."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "integrityFlag",
+            "docs": [
+              "0 = no integrity event this round, 1 = at least one device reported",
+              "an integrity event. Any other value is rejected."
             ],
             "type": "u8"
           }
@@ -938,10 +956,23 @@ export type DeviceRegistry = {
           },
           {
             "name": "devicesReporting",
+            "docs": [
+              "NR, as submitted."
+            ],
             "type": "u8"
           },
           {
             "name": "devicesInAgreement",
+            "docs": [
+              "NC, as submitted."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "integrityFlag",
+            "docs": [
+              "0 or 1, as submitted."
+            ],
             "type": "u8"
           },
           {
@@ -1348,7 +1379,7 @@ export type DeviceRegistry = {
     {
       "name": "maxDevicesPerAdd",
       "type": "u8",
-      "value": "5"
+      "value": "6"
     },
     {
       "name": "maxProofsPerTx",

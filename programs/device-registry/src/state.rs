@@ -163,7 +163,12 @@ pub struct VerificationAttestation {
     pub attestation_signature: [u8; 64],
 }
 
-/// One proof in a `submit_proofs` batch.
+/// One proof in a `submit_proofs` batch: one round of the shipment.
+///
+/// `devices_reporting`, `devices_in_agreement` and `integrity_flag` are facts
+/// the program records without judging them. It checks only that they are
+/// well-formed; whether a round is compliant is decided by a reader applying
+/// the rule in the shipment's committed config.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofEntry {
     /// Opaque 32-byte commitment produced off-chain.
@@ -171,10 +176,13 @@ pub struct ProofEntry {
     /// Unix timestamp of the proof. Strictly increasing across the shipment,
     /// never later than the block time.
     pub timestamp: i64,
-    /// Devices that reported in this interval.
+    /// NR: devices that responded this round. `<= expected_device_count`.
     pub devices_reporting: u8,
-    /// Devices whose readings agreed. `<= devices_reporting`.
+    /// NC: devices that were compliant this round. `<= devices_reporting`.
     pub devices_in_agreement: u8,
+    /// 0 = no integrity event this round, 1 = at least one device reported
+    /// an integrity event. Any other value is rejected.
+    pub integrity_flag: u8,
 }
 
 impl From<&ProofEntry> for logic::ProofInput {
@@ -184,6 +192,7 @@ impl From<&ProofEntry> for logic::ProofInput {
             timestamp: e.timestamp,
             devices_reporting: e.devices_reporting,
             devices_in_agreement: e.devices_in_agreement,
+            integrity_flag: e.integrity_flag,
         }
     }
 }

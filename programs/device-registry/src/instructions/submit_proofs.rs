@@ -28,6 +28,7 @@ pub fn handler(ctx: Context<SubmitProofs>, entries: Vec<ProofEntry>) -> Result<(
             timestamp: entry.timestamp,
             devices_reporting: entry.devices_reporting,
             devices_in_agreement: entry.devices_in_agreement,
+            integrity_flag: entry.integrity_flag,
             chain_hash_after: accepted.chain_hash_after,
         });
     }

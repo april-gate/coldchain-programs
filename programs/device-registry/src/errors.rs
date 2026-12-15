@@ -50,6 +50,8 @@ pub enum ColdchainError {
     TooManyProofs,
     #[msg("Batch is empty")]
     EmptyBatch,
+    #[msg("Invalid integrity flag: must be 0 or 1")]
+    InvalidIntegrityFlag,
 }
 
 impl From<LogicError> for ColdchainError {
@@ -74,6 +76,7 @@ impl From<LogicError> for ColdchainError {
             LogicError::TimestampNotIncreasing => ColdchainError::TimestampNotIncreasing,
             LogicError::TimestampInFuture => ColdchainError::TimestampInFuture,
             LogicError::InvalidReportCounts => ColdchainError::InvalidReportCounts,
+            LogicError::InvalidIntegrityFlag => ColdchainError::InvalidIntegrityFlag,
             LogicError::TooManyProofs => ColdchainError::TooManyProofs,
             LogicError::EmptyBatch => ColdchainError::EmptyBatch,
             LogicError::AttestationCapacityExceeded => ColdchainError::AttestationCapacityExceeded,

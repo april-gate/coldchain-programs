@@ -72,7 +72,21 @@ The shipment account is sized for exactly `expected_device_count` devices: 611 +
 
 There is no per-proof account. Each proof is a `ProofSubmitted` event in the transaction log, retrievable via standard RPC (`getSignaturesForAddress` on the shipment, then parse each transaction's events).
 
-Limits (exported as IDL constants): `MAX_DEVICES = 32`, `MAX_ATTESTATIONS = 3`, `MAX_DEVICES_PER_ADD = 5`, `MAX_PROOFS_PER_TX = 20`. The last two are bounded by the 1,232-byte transaction limit and set conservatively below it (the measured maxima with a separate fee payer are 6 and 21); the test suite checks they fit.
+Limits (exported as IDL constants): `MAX_DEVICES = 32`, `MAX_ATTESTATIONS = 3`, `MAX_DEVICES_PER_ADD = 6`, `MAX_PROOFS_PER_TX = 20`. The last two are bounded by the 1,232-byte transaction limit (measured with a separate fee payer, leaving room for a priority-fee instruction); the test suite measures the real maxima and checks they fit.
+
+### Proofs
+
+Each proof is one round of the shipment and records three public facts, alongside an opaque 32-byte `commitment` produced off-chain:
+
+| Field | Meaning |
+|---|---|
+| `devices_reporting` (NR) | devices that responded this round |
+| `devices_in_agreement` (NC) | devices that were compliant this round |
+| `integrity_flag` | 0 = none, 1 = at least one device reported an integrity event this round |
+
+The program records these facts without judging them. It checks only that they are well-formed (`NC <= NR <= expected_device_count`, flag 0 or 1) and emits them in `ProofSubmitted` exactly as submitted. No temperatures go on-chain.
+
+Compliance is decided by a reader, applying the rule in the shipment's committed config. For example, the Essential rule counts a round as compliant only when NC = NR = NT (the expected device count) and `integrity_flag` is 0.
 
 ## Hash chain
 
@@ -104,7 +118,7 @@ cp target/idl/device_registry.json target/types/device_registry.ts idl/
 | `set_provisioning_authority(new)` | current provisioning authority | Rotate the provisioning key. |
 | `create_shipment(nonce, manifest_commitment, expected_device_count)` | shipment authority | Create a shipment sized for `expected_device_count` devices. |
 | `add_devices(manifest_commitment, identity_pubkeys)` | provisioning authority + every device being added | Append devices (device accounts in `remaining_accounts`, same order as `identity_pubkeys`). Seals the shipment when the count is reached. |
-| `submit_proofs(entries)` | a listed device | Anchor a batch of proofs `{ commitment, timestamp, devices_reporting, devices_in_agreement }`. |
+| `submit_proofs(entries)` | a listed device | Anchor a batch of proofs `{ commitment, timestamp, devices_reporting, devices_in_agreement, integrity_flag }`. |
 | `close_shipment()` | shipment authority | One-way. Allowed whether or not the shipment was sealed. |
 | `attest_shipment_verification(chain_hash, outcome, signature)` | any verifier | Record a verification outcome on a closed shipment (max 3). |
 

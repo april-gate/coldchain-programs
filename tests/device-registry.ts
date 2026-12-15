@@ -262,6 +262,7 @@ describe("device-registry", () => {
     timestamp: BN;
     devicesReporting: number;
     devicesInAgreement: number;
+    integrityFlag: number;
   }
 
   /** `n` valid entries with increasing past timestamps, advancing `ctx.nextTs`. */
@@ -271,6 +272,7 @@ describe("device-registry", () => {
       timestamp: new BN(ctx.nextTs++),
       devicesReporting: ctx.expected,
       devicesInAgreement: ctx.expected,
+      integrityFlag: 0,
     }));
   }
 
@@ -732,6 +734,7 @@ describe("device-registry", () => {
         assert.equal(ev.data.timestamp.toString(), entries[i].timestamp.toString());
         assert.equal(ev.data.devicesReporting, entries[i].devicesReporting);
         assert.equal(ev.data.devicesInAgreement, entries[i].devicesInAgreement);
+        assert.equal(ev.data.integrityFlag, entries[i].integrityFlag);
       });
       assert.deepEqual(Buffer.from(evs[3].data.chainHashAfter), Buffer.from(acct.chainHash));
     });
@@ -795,6 +798,42 @@ describe("device-registry", () => {
       e2[0].devicesReporting = 4;
       e2[0].devicesInAgreement = 1;
       await expectError(() => submitProofs(ctx, ctx.devices[0], e2), "InvalidReportCounts");
+    });
+
+    it("accepts a batch mixing integrity_flag 0 and 1; each event carries the flag as submitted", async () => {
+      const ctx = await sealedShipment(3);
+      const device = ctx.devices[0];
+      const entries = makeEntries(ctx, 4);
+      const flags = [0, 1, 0, 1];
+      entries.forEach((e, i) => (e.integrityFlag = flags[i]));
+      // An integrity event can come with full agreement: the program records it, never judges it.
+      entries[1].devicesInAgreement = entries[1].devicesReporting;
+      const sig = await submitProofs(ctx, device, entries);
+
+      const evs = (await eventsOf(sig)).filter((e) => e.name === "proofSubmitted");
+      assert.equal(evs.length, 4);
+      evs.forEach((ev, i) => assert.equal(ev.data.integrityFlag, flags[i]));
+      assert.equal((await program.account.shipment.fetch(ctx.shipment)).proofCount, 4);
+    });
+
+    it("rejects integrity_flag = 2 (InvalidIntegrityFlag) and changes nothing", async () => {
+      const ctx = await sealedShipment(2);
+      await submitProofs(ctx, ctx.devices[0], makeEntries(ctx, 1));
+      const before = await program.account.shipment.fetch(ctx.shipment);
+
+      const entries = makeEntries(ctx, 3);
+      entries[2].integrityFlag = 2;
+      await expectError(() => submitProofs(ctx, ctx.devices[1], entries), "InvalidIntegrityFlag");
+
+      const after = await program.account.shipment.fetch(ctx.shipment);
+      assert.equal(after.proofCount, before.proofCount);
+      assert.deepEqual(after.chainHash, before.chainHash);
+      assert.deepEqual(after.lastCommitment, before.lastCommitment);
+      assert.equal(after.lastProofTimestamp.toString(), before.lastProofTimestamp.toString());
+      assert.deepEqual(
+        after.devices.map((d) => d.proofCount),
+        before.devices.map((d) => d.proofCount)
+      );
     });
 
     it("rejects an empty batch", async () => {

@@ -20,10 +20,10 @@ pub const MAX_DEVICES: u8 = 32;
 pub const MAX_ATTESTATIONS: u8 = 3;
 /// Most devices one `add_devices` call can add. Bounded by the 1,232-byte
 /// transaction limit (every device co-signs, and signer keys can't use lookup
-/// tables). Conservative starting value, below the measured size limit (6 with
-/// a separate fee payer); the optimum will be set during testing.
-/// `tests/device-registry.ts` checks that it fits.
-pub const MAX_DEVICES_PER_ADD: u8 = 5;
+/// tables). Set to the measured size limit with a separate fee payer, which
+/// still leaves room for a priority-fee instruction.
+/// `tests/device-registry.ts` measures the real maximum and checks that it fits.
+pub const MAX_DEVICES_PER_ADD: u8 = 6;
 /// Most proofs one `submit_proofs` call can carry. Bounded by the transaction
 /// size and the compute budget. Safe target, below the measured size limit
 /// (21 with a separate fee payer); `tests/device-registry.ts` checks that it fits.
@@ -54,6 +54,7 @@ pub enum LogicError {
     TimestampNotIncreasing,
     TimestampInFuture,
     InvalidReportCounts,
+    InvalidIntegrityFlag,
     TooManyProofs,
     EmptyBatch,
     AttestationCapacityExceeded,
@@ -114,6 +115,7 @@ pub struct ProofInput {
     pub timestamp: i64,
     pub devices_reporting: u8,
     pub devices_in_agreement: u8,
+    pub integrity_flag: u8,
 }
 
 /// Per-proof result, for the handler's events.
@@ -317,6 +319,9 @@ pub fn validate_proof_batch(
         {
             return Err(LogicError::InvalidReportCounts);
         }
+        if e.integrity_flag > 1 {
+            return Err(LogicError::InvalidIntegrityFlag);
+        }
 
         let sequence = proof_count;
         chain_hash = fold_chain_hash(chain_hash, e.commitment, sequence, submitter, e.timestamp);
@@ -424,6 +429,7 @@ mod tests {
             timestamp: ts,
             devices_reporting: 1,
             devices_in_agreement: 1,
+            integrity_flag: 0,
         }
     }
 
@@ -791,6 +797,28 @@ mod tests {
         assert_eq!(
             validate_proof_batch(&s, key(1), 100, &[bad]),
             Err(LogicError::InvalidReportCounts)
+        );
+    }
+
+    #[test]
+    fn proofs_integrity_flag() {
+        let s = sealed_shipment(2);
+        let mut p0 = proof(10);
+        p0.integrity_flag = 0;
+        let mut p1 = proof(11);
+        p1.integrity_flag = 1;
+        assert!(validate_proof_batch(&s, key(1), 100, &[p0, p1]).is_ok());
+
+        let mut bad = proof(12);
+        bad.integrity_flag = 2;
+        assert_eq!(
+            validate_proof_batch(&s, key(1), 100, &[p0, p1, bad]),
+            Err(LogicError::InvalidIntegrityFlag)
+        );
+        bad.integrity_flag = u8::MAX;
+        assert_eq!(
+            validate_proof_batch(&s, key(1), 100, &[bad]),
+            Err(LogicError::InvalidIntegrityFlag)
         );
     }
 

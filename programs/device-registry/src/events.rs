@@ -51,8 +51,12 @@ pub struct ProofSubmitted {
     /// Opaque 32-byte commitment produced off-chain.
     pub commitment: [u8; 32],
     pub timestamp: i64,
+    /// NR, as submitted.
     pub devices_reporting: u8,
+    /// NC, as submitted.
     pub devices_in_agreement: u8,
+    /// 0 or 1, as submitted.
+    pub integrity_flag: u8,
     /// The shipment's chain hash after folding in this proof.
     pub chain_hash_after: [u8; 32],
 }
