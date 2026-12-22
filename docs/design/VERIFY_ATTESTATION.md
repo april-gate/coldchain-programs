@@ -1,5 +1,8 @@
 # Implementation Spec: Verification Attestation Layer
 
+> **Superseded in part (2026-12-10).** Attestation capacity is now **3**
+> per shipment (`MAX_ATTESTATIONS`), not 8. Everything else here still applies.
+
 ## Context: read this *together with* `HASH_CHAIN_IMPLEMENTATION.md`
 
 This change builds on the hash-chain implementation. The two specs are

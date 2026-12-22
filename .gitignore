@@ -12,6 +12,8 @@ test-ledger
 *.log
 *.zip
 
+CC_instructions/subscription_model
+
 # Solana program / wallet keypairs — keep locally (filename = program ID, handy
 # for reference) but never commit the secret key material.
 APRBVwwJJeStD5wShyg4HivneDYj4TCPYKtSFX5F4jez.json

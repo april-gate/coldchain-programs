@@ -1,12 +1,12 @@
 use anchor_lang::prelude::*;
-use crate::state::*;
+
 use crate::events::*;
-use crate::errors::*;
+use crate::logic;
+use crate::state::*;
 
 pub fn handler(ctx: Context<CloseShipment>) -> Result<()> {
     let shipment = &mut ctx.accounts.shipment;
-
-    require!(!shipment.closed, ColdchainError::ShipmentClosed);
+    logic::validate_close(shipment.closed)?;
 
     shipment.closed = true;
 
@@ -20,8 +20,7 @@ pub fn handler(ctx: Context<CloseShipment>) -> Result<()> {
 
 #[derive(Accounts)]
 pub struct CloseShipment<'info> {
-    /// Operator-only, one-way. The `has_one = authority` constraint ensures
-    /// only the wallet that founded the shipment can dissolve it.
+    /// Operator-only, one-way. Closing an unsealed shipment is allowed.
     #[account(mut, has_one = authority)]
     pub shipment: Account<'info, Shipment>,
 
